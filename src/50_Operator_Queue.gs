@@ -4926,14 +4926,37 @@ function FIX_20260903_reconcileAllExistingOperatorQueue() {
   }
   // CF_SERVICEOPS_V5_14_2_IDENTITY_CONFLICT_UI_R1
   // Creation evidence is immutable; later sync/certification must not reset elapsed time.
+  /* CF_SERVICEOPS_V5_14_6_ORDER_CREATED_FALLBACK_R1
+   * Sales Orders linked from Striven (staff-created, or linked by older
+   * versions) have no ServiceOps creation journal, so the queue showed
+   * "Sales Order creation time: unavailable". Fall back to the refreshed
+   * Striven Operational Data row for the same Work Order ID (read once per run).
+   */
+  var operationalOrderDates_=null;
+  function operationalOrderDate_(id){
+    id=clean_(id);if(!id)return '';
+    if(operationalOrderDates_===null){
+      operationalOrderDates_={};
+      try{
+        CF.Util.readRecords('STRIVEN_OPERATIONAL_DATA').forEach(function(row){
+          if(upper_(row['Entity Type'])!=='WORK_ORDER')return;
+          var wid=clean_(row['Work Order ID']||row['Entity ID']),when=row['Created At']||row['Sales Order Date'];
+          if(wid&&when&&!operationalOrderDates_[wid])operationalOrderDates_[wid]=when;
+        });
+      }catch(e){}
+    }
+    return operationalOrderDates_[id]||'';
+  }
   function processedValue_(r){
     var root=parseJournal_(r['Write Journal JSON']),order=root.salesOrderCreate||{},id=clean_(r['Work Order ID']);
-    if(!id||clean_(root.requestId||order.requestId)!==clean_(r['Request ID']))return '';
-    var cert=order.certification&&order.certification.result||{};
-    if(clean_(cert.salesOrderId)===id&&cert.orderCreatedAt)return cert.orderCreatedAt;
-    var verified=order.verification&&order.verification.result||{},body=verified.body||{};
-    if(clean_(body.id||body.Id)===id&&(body.dateCreated||body.DateCreated))return body.dateCreated||body.DateCreated;
-    return '';
+    if(!id)return '';
+    if(clean_(root.requestId||order.requestId)===clean_(r['Request ID'])){
+      var cert=order.certification&&order.certification.result||{};
+      if(clean_(cert.salesOrderId)===id&&cert.orderCreatedAt)return cert.orderCreatedAt;
+      var verified=order.verification&&order.verification.result||{},body=verified.body||{};
+      if(clean_(body.id||body.Id)===id&&(body.dateCreated||body.DateCreated))return body.dateCreated||body.DateCreated;
+    }
+    return operationalOrderDate_(id);
   }
   function processComplete_(r){return !!clean_(r['Work Order ID'])||upper_(r['Current Stage'])==='SALES ORDER CREATED'||upper_(r['Striven Sync Status'])==='SYNCED';}
   function matchEvidence_(r){

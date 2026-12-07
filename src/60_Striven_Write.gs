@@ -4220,19 +4220,31 @@ function rootJournal_(record) {
       var reqEmail=normEmail_(record['Normalized Email']||record['Email']);
       var reqPhone=normPhone_(record['Normalized Phone']||record['Phone']);
       var reqAltPhone=normPhone_(record['Normalized Alt Phone']||record['Alt Phone']);
-      var reqFirst=upper_(record['First Name']),reqLast=upper_(record['Last Name']);
-      var gotFirst=upper_(prop_(c,['FirstName','firstName'])),gotLast=upper_(prop_(c,['LastName','lastName']));
+      /* CF_SERVICEOPS_V5_14_6_CONTACT_NAME_NORMALIZATION_R1
+       * Webform names often carry punctuation that Striven stores differently:
+       * "Frank (Francis)" vs "Francis", "O'Neill" vs "O’Neill"/"ONeill".
+       * Compare normalized name tokens; a real surname/first-name conflict still blocks.
+       */
+      var nameTokens_=function(v){
+        var t=String(v===null||v===undefined?'':v);
+        try{if(typeof t.normalize==='function')t=t.normalize('NFD').replace(/[\u0300-\u036f]/g,'');}catch(ignoredNormalize){}
+        return t.toUpperCase().replace(/['\u2018\u2019\u02bc`]/g,'').replace(/[^A-Z0-9]+/g,' ').trim().split(/\s+/).filter(Boolean);
+      };
+      var tokensOverlap_=function(a,b){for(var i=0;i<a.length;i++){if(b.indexOf(a[i])!==-1)return true;}return false;};
+      var reqFirstTokens=nameTokens_(record['First Name']),reqLastTokens=nameTokens_(record['Last Name']);
+      var gotFirstTokens=nameTokens_(prop_(c,['FirstName','firstName'])),gotLastTokens=nameTokens_(prop_(c,['LastName','lastName']));
+      var reqFirst=reqFirstTokens.join(' '),reqLast=reqLastTokens.join(' ');
+      var gotFirst=gotFirstTokens.join(' '),gotLast=gotLastTokens.join(' ');
       var emails=arr_(prop_(c,['Emails','emails'])).map(function(x){return normEmail_(prop_(x,['Email','email']));}).filter(Boolean);
       var phones=arr_(prop_(c,['Phones','phones'])).map(function(x){return normPhone_(prop_(x,['Number','number']));}).filter(Boolean);
       var emailMatch=!!reqEmail&&emails.indexOf(reqEmail)!==-1;
       var phoneMatch=!!reqPhone&&phones.indexOf(reqPhone)!==-1;
       var altPhoneMatch=!!reqAltPhone&&phones.indexOf(reqAltPhone)!==-1;
       var channelMatch=emailMatch||phoneMatch||altPhoneMatch;
-      var surnameConflict=!!(reqLast&&gotLast&&reqLast!==gotLast);
+      var surnameConflict=!!(reqLast&&gotLast&&reqLast.replace(/\s+/g,'')!==gotLast.replace(/\s+/g,''));
       var firstCompatible=true;
       if(reqFirst&&gotFirst&&reqFirst!==gotFirst){
-        var gotFirstTokens=String(gotFirst).replace(/[^A-Z0-9]+/g,' ').trim().split(/\s+/).filter(Boolean);
-        firstCompatible=gotFirstTokens.indexOf(reqFirst)!==-1;
+        firstCompatible=tokensOverlap_(reqFirstTokens,gotFirstTokens);
       }
       var nameConflict=surnameConflict||!firstCompatible;
       return {ok:channelMatch&&!nameConflict,emailMatch:emailMatch,phoneMatch:phoneMatch,altPhoneMatch:altPhoneMatch,nameConflict:nameConflict,remoteFirstName:gotFirst,remoteLastName:gotLast};
@@ -5497,6 +5509,50 @@ function executeApproved(requestId,options){options=options||{};if(options.execu
     return{proven:proven,operatorApproved:operatorApproved,canonicalContactId:canonical,legacyContactIds:legacy,orderContactId:orderContactId,expectedContactId:expectedContactId};
   }
 
+  /* CF_SERVICEOPS_V5_14_6_SAME_PREMISES_LOCATION_R1
+   * Striven often holds duplicate Location records for one address (for example
+   * an older staff-entered Location and the Location ServiceOps linked). A Sales
+   * Order that bills/ships to the other duplicate is the same service premises.
+   * Accept it only when BOTH Location IDs belong to the request Customer in the
+   * refreshed Location cache and their normalized address AND postal are equal.
+   * A Location at a different address remains a blocking certification issue.
+   */
+  function v514LocationCacheRows_(locationId){
+    var id=clean_(locationId);
+    if(!id||id==='0')return[];
+    var d=deps_(),sheet=d.util.requireSheet('STRIVEN_LOCATION_DATA');
+    if(sheet.getLastRow()<2)return[];
+    var headers=d.util.getActualHeaders(sheet),col=headers.indexOf('Location ID')+1;
+    if(!col)return[];
+    return sheet.getRange(2,col,sheet.getLastRow()-1,1).createTextFinder(id).matchEntireCell(true).findAll().map(function(range){
+      var values=sheet.getRange(range.getRow(),1,1,headers.length).getValues()[0];
+      return d.util.rowToRecord(headers,values,range.getRow());
+    });
+  }
+  function v514PremisesKey_(row){
+    if(!row)return'';
+    var util=deps_().util;
+    var address=clean_(row['Normalized Address'])||util.normalizeAddress(row['Full Address']);
+    var postal=clean_(row['Normalized Postal'])||util.normalizePostal(row['Postal Code']);
+    address=util.normalizeAddress(address);
+    postal=util.normalizePostal(postal);
+    return address&&postal?address+'|'+postal:'';
+  }
+  function v514SamePremisesLocation_(customerId,expectedLocationId,bill,ship,readRows){
+    customerId=clean_(customerId);expectedLocationId=clean_(expectedLocationId);bill=clean_(bill);ship=clean_(ship);
+    var out={samePremises:false,expectedLocationId:expectedLocationId,actualLocationId:bill,reason:''};
+    if(!customerId||!expectedLocationId||!bill||bill==='0'||bill!==ship||bill===expectedLocationId){out.reason='NOT_A_SINGLE_DIFFERENT_LOCATION';return out;}
+    readRows=readRows||v514LocationCacheRows_;
+    var pick=function(id){return(readRows(id)||[]).filter(function(row){return clean_(row['Location ID'])===id&&clean_(row['Customer ID'])===customerId;})[0]||null;};
+    var expectedRow,actualRow;
+    try{expectedRow=pick(expectedLocationId);actualRow=pick(bill);}catch(e){out.reason='LOCATION_CACHE_READ_FAILED';return out;}
+    if(!expectedRow||!actualRow){out.reason='LOCATION_NOT_UNDER_REQUEST_CUSTOMER_IN_CACHE';return out;}
+    var a=v514PremisesKey_(expectedRow),b=v514PremisesKey_(actualRow);
+    out.expectedPremises=a;out.actualPremises=b;
+    if(!a||!b||a!==b){out.reason='DIFFERENT_PREMISES';return out;}
+    out.samePremises=true;out.reason='DUPLICATE_LOCATION_RECORDS_SAME_PREMISES';
+    return out;
+  }
   function v511ReadOnlyVerify_(requestId,preferredSalesOrderId){
     var record=request_(requestId);
     var salesOrderId=clean_(preferredSalesOrderId||record['Work Order ID']);
@@ -5596,13 +5652,18 @@ var issues=[];
     var canonicalContactLineage=v514CanonicalContactLineage_(record,contact,contactId_(record));
     var contactIdentityAccepted=checks.contact===true||canonicalContactLineage.proven===true;
     var missingLocationRepresentation=!!expectedLocationId&&billMissing&&shipMissing&&checks.customer===true&&contactIdentityAccepted;
+    var samePremises={samePremises:false,reason:'NOT_EVALUATED'};
+    if(checks.customer===true&&contactIdentityAccepted&&(checks.billToLocation!==true||checks.shipToLocation!==true)&&!missingLocationRepresentation){
+      samePremises=v514SamePremisesLocation_(customer,expectedLocationId,bill,ship);
+    }
+    var samePremisesLocation=samePremises.samePremises===true;
     var taskBackedIdentity=taskEvidence.hasTask===true&&checks.customer===true&&contactIdentityAccepted&&
-      ((checks.billToLocation===true&&checks.shipToLocation===true)||missingLocationRepresentation);
+      ((checks.billToLocation===true&&checks.shipToLocation===true)||missingLocationRepresentation||samePremisesLocation);
     var taskBackedLineItemRepresentation=taskBackedIdentity;
     var repairableIssues=issues.filter(function(key){
       return key==='customFields'||
         (canonicalContactLineage.proven===true&&taskBackedIdentity&&key==='contact')||
-        (missingLocationRepresentation&&(key==='billToLocation'||key==='shipToLocation'))||
+        ((missingLocationRepresentation||samePremisesLocation)&&(key==='billToLocation'||key==='shipToLocation'))||
         (taskBackedLineItemRepresentation&&key==='lineItem');
     });
     var blockingIssues=issues.filter(function(key){return repairableIssues.indexOf(key)===-1;});
@@ -5637,7 +5698,8 @@ var issues=[];
         billToLocationId:bill,
         shipToLocationId:ship,
         bothMissingOrZero:billMissing&&shipMissing,
-        treatedAsRepairable:missingLocationRepresentation
+        samePremises:samePremises,
+        treatedAsRepairable:missingLocationRepresentation||samePremisesLocation
       },
       existingTaskEvidence:taskEvidence,
       canonicalContactLineage:canonicalContactLineage,
