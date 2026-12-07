@@ -11,9 +11,9 @@ About 110 requests came in. All but 6 completed automatically, and none of these
 |---|---|---|---|---|
 | 1 | "Blocked location match … multiple Locations … same street/postal" | 2 (Nov 7, Nov 9) | Striven has 2+ Location records for the same address under one Customer. Matching treated duplicates as ambiguity. | Pick one by rule: only active, then Primary Location, then the Location used for the latest service, then the oldest record. Different units or addresses are never merged. |
 | 2 | "Existing Sales Order … failed read-only certification: billToLocation, shipToLocation, customFields" | 2 (Nov 16, Nov 24) | The Sales Order points at a different Location record than the one ServiceOps chose. That other record is usually a duplicate of the same address. (customFields was already treated as fixable.) | Certification accepts it when both Location IDs belong to the request's Customer and have the same address and postal code. A different address still blocks. |
-| 3 | "Existing Contact 38360 did not pass direct identity verification" | 1 (Nov 26) | Name check compared raw text: "Frank (Francis)" vs "Francis", "O'Neill" vs "O’Neill" counted as different people. | Names are compared without punctuation, apostrophes or accents, and a nickname in brackets matches. A phone or email match is still required, and a different surname still blocks. |
+| 3 | "Existing Contact 38360 did not pass direct identity verification" | 1 (Nov 26) | Name check compared raw text: "Frank (Francis)" vs "Francis", "O'Neill" vs "O’Neill" counted as different people. | Names are compared without punctuation, apostrophes or accents, and a nickname in brackets matches. A phone or email match is still required, and the whole surname must still match. |
 | 4 | "Multiple Contacts on the resolved Customer have the submitted name" | 1 (Dec 1) | Duplicate Contact records with the same name under one Customer. | Link the oldest record when every candidate has exactly the same full name. Different names stay in review. |
-| 5 | NEEDS REVIEW rows that staff already handled in Striven | 3 of the 6 above already have a Sales Order and Task | Nothing ever re-checked or closed a review row. | Backlog sweep (below) closes them as "Sales Order handled in Striven". |
+| 5 | NEEDS REVIEW rows that staff already handled in Striven | 3 of the 6 above already have a Sales Order and Task | Nothing ever re-checked a review row after 7 days. | Backlog sweep (below) records the order on the row for a person to close, and re-checks Sales Order reviews with today's rules. |
 | 6 | "Sales Order creation time: unavailable" on COMPLETED rows | 2 (Oct 30, Nov 28) | The Queue only read the time from ServiceOps' own creation record. Orders that were linked, not created, have no such record. | Fall back to the order's Created At in Striven Operational Data. |
 
 ## Historical (older code versions, mostly fixed already)
@@ -45,14 +45,13 @@ that stalled longer was never looked at again, so it stayed in its in-progress s
 * Scheduled runs (every 6 hours, from the existing watchdog) start only after you set the script property
   `CF_SERVICEOPS_STALE_SWEEP_ENABLED=TRUE`.
 
-What it does per row:
+What it does per row. It never marks anything COMPLETED itself. Every order must pass the normal automatic check.
 
-* NEEDS REVIEW and a Sales Order is linked: marks it COMPLETED, "Sales Order handled in Striven".
-* NEEDS REVIEW for an old Sales Order rule (Quoted, durable order exists, failed certification): re-checks the order with today's rules (one GET request) and re-queues it if it now passes.
-* NEEDS REVIEW, no Sales Order: runs the existing high-confidence order matcher. If it finds the order, it closes the row. Otherwise it leaves the row alone.
-* Stalled more than 7 days and already has a Sales Order: puts it back in the queue to be certified.
-* Stalled more than 7 days with no Sales Order: closes the row if the matcher finds an order. Otherwise it moves the row to NEEDS REVIEW with "Stalled … confirm whether service is still needed".
-* It skips customer identity conflicts, possible duplicates, UNCERTAIN_RECONCILE and duplicate-risk rows.
+* NEEDS REVIEW for an old Sales Order rule (Quoted, durable order exists, failed certification): re-checks the order with today's rules (one read-only GET) and re-queues it if it now passes.
+* Other NEEDS REVIEW rows: if the existing matcher finds the order staff created, it records the link so the operator sees it. The review stays for a person to close.
+* Stalled more than 7 days with a Sales Order (known or newly matched): re-queued so the order is certified the normal way.
+* Stalled more than 7 days with no Sales Order: moved to NEEDS REVIEW with "Stalled … confirm whether service is still needed".
+* Customer identity conflicts, possible duplicates, UNCERTAIN_RECONCILE and duplicate-risk rows are skipped.
 
 ## Needs a person, not code
 

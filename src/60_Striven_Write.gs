@@ -4241,7 +4241,7 @@ function rootJournal_(record) {
       var phoneMatch=!!reqPhone&&phones.indexOf(reqPhone)!==-1;
       var altPhoneMatch=!!reqAltPhone&&phones.indexOf(reqAltPhone)!==-1;
       var channelMatch=emailMatch||phoneMatch||altPhoneMatch;
-      var surnameConflict=!!(reqLast&&gotLast&&reqLast.replace(/\s+/g,'')!==gotLast.replace(/\s+/g,'')&&!tokensOverlap_(reqLastTokens,gotLastTokens));
+      var surnameConflict=!!(reqLast&&gotLast&&reqLast.replace(/\s+/g,'')!==gotLast.replace(/\s+/g,''));
       var firstCompatible=true;
       if(reqFirst&&gotFirst&&reqFirst!==gotFirst){
         firstCompatible=tokensOverlap_(reqFirstTokens,gotFirstTokens);

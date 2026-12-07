@@ -1329,11 +1329,14 @@ CF.EventDrivenServiceAutomation = (function () {
    *  2) NEEDS REVIEW rows that staff resolved directly in Striven (by creating
    *     the Sales Order) were never closed.
    * This sweep is GOOGLE-SHEET-ONLY. It never creates or updates anything in
-   * Striven and never creates a Sales Order. It only:
-   *  - closes a row as COMPLETED when a Sales Order is already linked, or the
-   *    existing high-confidence operational reconciler links one;
-   *  - moves an old stalled row with no Sales Order to NEEDS REVIEW with a plain
-   *    explanation, so it stops looking like work in progress.
+   * Striven and never creates a Sales Order. It never marks a row COMPLETED
+   * itself: every order (already known or newly linked by the existing
+   * reconciler) must pass the normal certification gate in the worker.
+   *  - review rows from retired Sales Order rules are re-checked with today's
+   *    read-only certification and requeued when they now pass;
+   *  - stalled rows (>7 days) with a known or newly linked order are requeued;
+   *  - stalled rows with no order move to NEEDS REVIEW with a plain reason;
+   *  - other review rows only get the linked order recorded for the operator.
    * Customer identity conflicts and possible duplicates are left untouched.
    * Scheduled runs are OFF until script property
    * CF_SERVICEOPS_STALE_SWEEP_ENABLED=TRUE; RUN_StaleSweepPreview() is read-only.
@@ -1356,30 +1359,10 @@ CF.EventDrivenServiceAutomation = (function () {
     if(!customerId)return{action:'LEAVE',reason:'NO_RESOLVED_CUSTOMER'};
     if(knownOrderId_(r)){
       if(review&&staleExistingOrderReview_(r))return{action:'RECERTIFY',reason:'SALES_ORDER_REVIEW_RECHECK_WITH_CURRENT_RULES'};
-      if(review)return{action:'CLOSE_LINKED',reason:'REVIEW_ALREADY_HAS_SALES_ORDER'};
+      if(review)return{action:'LEAVE',reason:'REVIEW_HAS_SALES_ORDER_PERSON_DECIDES'};
       return{action:'REQUEUE',reason:'STALLED_ROW_HAS_SALES_ORDER_NEEDS_CERTIFICATION'};
     }
     return{action:'TRY_LINK',reason:review?'REVIEW_MAY_HAVE_MANUAL_SALES_ORDER':'STALLED_BEFORE_SALES_ORDER',stale:old,review:review};
-  }
-  function staleSweepClose_(r,reason){
-    var priorStage=clean_(r['Current Stage']),priorReason=clean_(r['Manual Review Reason']||r['Blocking Issue']);
-    if(typeof CF.Util.clearRowDataValidations==='function')CF.Util.clearServiceRequestRowValidationsById(r['Request ID']);
-    CF.Util.patchServiceRequestById(r['Request ID'],{
-      'Updated At':now_(),
-      'Current Stage':'COMPLETED',
-      'Request Status':'COMPLETED',
-      'Manual Review?':'NO',
-      'Manual Review Reason':'',
-      'Blocking Issue':'',
-      'Next Action':'NONE',
-      'Work Order Action':'LINK EXISTING',
-      'Striven Sync Status':'SYNCED',
-      'Striven Sync Error':'',
-      'Reconciliation Status':'CLOSED BY BACKLOG SWEEP — SALES ORDER '+knownOrderId_(r)+' FOUND IN STRIVEN',
-      'Final Outcome':'COMPLETED - SALES ORDER HANDLED IN STRIVEN',
-      'Completed At':clean_(r['Completed At'])||now_()
-    });
-    log_('STALE_SWEEP','CLOSED_LINKED_SALES_ORDER',r['Request ID'],{salesOrderId:knownOrderId_(r),priorStage:priorStage,priorReason:priorReason,reason:reason},'Sheet-only closure; no Striven write.');
   }
   function staleSweepPark_(r){
     var message='Stalled at '+clean_(r['Current Stage'])+' and outside the 7-day automatic recovery window. No Sales Order was found in Striven. Confirm whether this service is still needed, then continue or cancel it.';
@@ -1399,7 +1382,7 @@ CF.EventDrivenServiceAutomation = (function () {
   function staleSweep(options){
     options=options||{};
     var apply=options.apply===true,max=Math.max(1,Number(options.maxRows)||STALE_SWEEP_MAX_ROWS),nowMs=Date.now(),started=Date.now();
-    var out={ok:true,version:VERSION,mode:apply?'APPLY_SHEET_ONLY':'PREVIEW_READ_ONLY',scanned:0,eligible:0,closed:0,linkedThenClosed:0,parked:0,left:0,wouldClose:0,wouldTryLink:0,byReason:{},samples:[],liveStrivenWriteExecuted:false,liveWriteExecuted:false};
+    var out={ok:true,version:VERSION,mode:apply?'APPLY_SHEET_ONLY':'PREVIEW_READ_ONLY',scanned:0,eligible:0,linked:0,requeued:0,parked:0,left:0,wouldTryLink:0,wouldRequeue:0,byReason:{},samples:[],liveStrivenWriteExecuted:false,liveWriteExecuted:false};
     var rows=CF.Util.readRecords('SERVICE_REQUESTS');
     for(var i=0;i<rows.length;i++){
       var r=rows[i],c=staleSweepClassify_(r,nowMs);out.scanned++;
@@ -1407,24 +1390,32 @@ CF.EventDrivenServiceAutomation = (function () {
       out.eligible++;out.byReason[c.reason]=(out.byReason[c.reason]||0)+1;
       if(out.samples.length<40)out.samples.push({requestId:clean_(r['Request ID']),stage:clean_(r['Current Stage']),action:c.action,reason:c.reason,salesOrderId:knownOrderId_(r)});
       if(c.action==='LEAVE'){out.left++;continue;}
-      if(!apply){if(c.action==='CLOSE_LINKED')out.wouldClose++;else if(c.action==='TRY_LINK')out.wouldTryLink++;else out.wouldRequeue=(out.wouldRequeue||0)+1;continue;}
-      if(out.closed+out.parked+(out.requeued||0)>=max||Date.now()-started>150000){out.truncated=true;break;}
-      if(c.action==='CLOSE_LINKED'){staleSweepClose_(r,c.reason);out.closed++;continue;}
+      if(!apply){if(c.action==='TRY_LINK')out.wouldTryLink++;else out.wouldRequeue++;continue;}
+      if(out.linked+out.parked+out.requeued>=max||Date.now()-started>150000){out.truncated=true;break;}
       if(c.action==='RECERTIFY'){
         var rechecked=recoverStaleExistingOrderReview_(r);
-        if(rechecked&&upper_(rechecked['Current Stage'])!=='NEEDS REVIEW'){enqueue_(r['Request ID']);out.requeued=(out.requeued||0)+1;}
+        if(rechecked&&upper_(rechecked['Current Stage'])!=='NEEDS REVIEW'){enqueue_(r['Request ID']);out.requeued++;}
         else out.left++;
         continue;
       }
-      if(c.action==='REQUEUE'){enqueue_(r['Request ID']);out.requeued=(out.requeued||0)+1;log_('STALE_SWEEP','REQUEUED_FOR_CERTIFICATION',r['Request ID'],{salesOrderId:knownOrderId_(r)},'Existing Sales Order will be certified; another Sales Order can never be created once one is known.');continue;}
+      if(c.action==='REQUEUE'){enqueue_(r['Request ID']);out.requeued++;log_('STALE_SWEEP','REQUEUED_FOR_CERTIFICATION',r['Request ID'],{salesOrderId:knownOrderId_(r)},'Existing Sales Order will be certified; another Sales Order can never be created once one is known.');continue;}
       try{reconcileOperationalLinks_(r['Request ID']);}catch(linkError){log_('STALE_SWEEP','LINK_RECONCILE_FAILED',r['Request ID'],{error:String(linkError&&linkError.message||linkError)},'');continue;}
       var after=request_(r['Request ID'])||r;
-      if(knownOrderId_(after)){staleSweepClose_(after,c.reason+'_LINKED_BY_RECONCILER');out.closed++;out.linkedThenClosed++;continue;}
+      // A reconciler link is not proof of completion: it must pass the same
+      // certification gate as any known order. Review rows keep their review
+      // (the linked order is now visible to the operator); stalled rows requeue.
+      if(knownOrderId_(after)){
+        out.linked++;
+        if(c.review){out.left++;continue;}
+        enqueue_(r['Request ID']);out.requeued++;
+        log_('STALE_SWEEP','LINKED_AND_REQUEUED_FOR_CERTIFICATION',r['Request ID'],{salesOrderId:knownOrderId_(after)},'Linked order must pass certification before completion.');
+        continue;
+      }
       if(c.stale&&!c.review){staleSweepPark_(after);out.parked++;continue;}
       out.left++;
     }
     if(apply&&out.requeued)ensureWorker_(WORKER_DELAY_MS,'');
-    if(apply&&(out.closed||out.parked))refreshQueue_();
+    if(apply&&(out.linked||out.parked))refreshQueue_();
     out.durationMs=Date.now()-started;
     return out;
   }

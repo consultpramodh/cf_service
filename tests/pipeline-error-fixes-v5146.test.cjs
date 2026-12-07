@@ -21,6 +21,9 @@ const upper_ = v => clean_(v).toUpperCase();
   assert.equal(id(contact('Frank', 'ONeill', '4165550100')).ok, true, 'apostrophe dropped');
   assert.equal(id(contact('Mary', "O'Neill", '4165550100')).ok, false, 'different first name still conflicts');
   assert.equal(id(contact('Frank', 'Smith', '4165550100')).ok, false, 'different surname still conflicts');
+  const hy = make({ 'First Name': 'Ann', 'Last Name': 'Smith-Jones', 'Normalized Phone': '4165550100' });
+  assert.equal(hy(contact('Ann', 'Smith-Brown', '4165550100')).ok, false, 'partial compound surname is a conflict');
+  assert.equal(hy(contact('Ann', 'Smith Jones', '4165550100')).ok, true, 'hyphen vs space');
   assert.equal(id(contact('Frank', "O'Neill", '9055550100')).ok, false, 'no phone/email match still fails');
   id = make({ 'First Name': 'José', 'Last Name': 'Núñez', 'Normalized Phone': '4165550100' });
   assert.equal(id(contact('Jose', 'Nunez', '4165550100')).ok, true, 'accents');
@@ -81,19 +84,20 @@ const upper_ = v => clean_(v).toUpperCase();
     terminal_: r => /^(COMPLETED|CANCELLED|DUPLICATE)/.test(upper_(r['Current Stage'])),
     dateMs_: v => new Date(v).getTime() || 0,
     knownOrderId_: r => clean_(r['Work Order ID']) };
-  vm.runInNewContext(slice(s, '  function staleExistingOrderReview_(r){', '  function recoverStaleExistingOrderReview_(') + slice(s, '  function staleSweepClassify_(r,nowMs){', '  function staleSweepClose_(') + ';this.c=staleSweepClassify_;', ctx);
+  vm.runInNewContext(slice(s, '  function staleExistingOrderReview_(r){', '  function recoverStaleExistingOrderReview_(') + slice(s, '  function staleSweepClassify_(r,nowMs){', '  function staleSweepPark_(') + ';this.c=staleSweepClassify_;', ctx);
   const now = new Date('2026-12-07T12:00:00Z').getTime();
   const R = o => Object.assign({ 'Submitted At': '2026-10-01T10:00:00Z', 'Matched Customer ID': '9', 'Duplicate Risk Status': 'NONE' }, o);
   assert.equal(ctx.c(R({ 'Current Stage': 'COMPLETED' }), now), null);
   assert.equal(ctx.c(R({ 'Current Stage': 'CUSTOMER RESOLVED', 'Submitted At': '2026-12-06T10:00:00Z' }), now), null, 'recent in-flight is the worker\'s job');
   assert.equal(ctx.c(R({ 'Current Stage': 'CUSTOMER RESOLVED' }), now).action, 'TRY_LINK');
   assert.equal(ctx.c(R({ 'Current Stage': 'SALES ORDER CREATED', 'Work Order ID': '1' }), now).action, 'REQUEUE');
-  assert.equal(ctx.c(R({ 'Current Stage': 'NEEDS REVIEW', 'Work Order ID': '587447', 'Manual Review Reason': 'Multiple Contacts on the resolved Customer have the submitted name.' }), now).action, 'CLOSE_LINKED');
+  assert.equal(ctx.c(R({ 'Current Stage': 'NEEDS REVIEW', 'Work Order ID': '587447', 'Manual Review Reason': 'Multiple Contacts on the resolved Customer have the submitted name.' }), now).action, 'LEAVE', 'never auto-closes without certification');
   assert.equal(ctx.c(R({ 'Current Stage': 'NEEDS REVIEW', 'Work Order ID': '586934', 'Manual Review Reason': 'Existing Sales Order 586934 failed read-only certification: billToLocation. DO NOT CREATE ANOTHER SALES ORDER.' }), now).action, 'RECERTIFY');
   assert.equal(ctx.c(R({ 'Current Stage': 'NEEDS REVIEW', 'Matched Customer ID': '' }), now).action, 'LEAVE', 'customer identity conflicts stay with a person');
   assert.equal(ctx.c(R({ 'Current Stage': 'NEEDS REVIEW', 'Work Order ID': '1', 'Manual Review Reason': 'Possible duplicate of SR-1.' }), now).action, 'LEAVE');
   assert.equal(ctx.c(R({ 'Current Stage': 'NEEDS REVIEW', 'Manual Review Reason': 'Unsafe customer/contact reconciliation state UNCERTAIN_RECONCILE_REQUIRED was parked.' }), now).action, 'LEAVE');
   const sweep = slice(s, '  function staleSweep(options){', '  function scheduledStaleSweep_(){');
+  assert(!/'Current Stage':'COMPLETED'/.test(sweep) && !s.includes('function staleSweepClose_'), 'sweep never marks COMPLETED directly');
   assert(!/OrderPreflight\.(approveRequest|executeApproved)|StrivenHttp|http\.request/.test(sweep), 'sweep never writes to Striven');
   assert(s.includes("if(upper_(props_().getProperty(STALE_SWEEP_ENABLED))!=='TRUE')return{ok:true,status:'STALE_SWEEP_DISABLED'"), 'scheduled sweep is opt-in');
 }
