@@ -1254,12 +1254,14 @@ CF.EventDrivenServiceAutomation = (function () {
     }catch(notesError){
       manualWorkOrderNotes={ok:false,status:'MANUAL_WORK_ORDER_INTERNAL_NOTES_MAINTENANCE_ERROR',error:String(notesError&&notesError.message||notesError),liveWriteExecuted:false};
     }
+    var staleSweepResult=scheduledStaleSweep_();
     return{
       ok:(!scopedContacts||scopedContacts.ok!==false)&&(!manualWorkOrderNotes||manualWorkOrderNotes.ok!==false),
       version:VERSION,
       status:'IDLE_SERVICEOPS_MAINTENANCE_COMPLETE',
       customerScopedContacts:scopedContacts,
       manualWorkOrderInternalNotes:manualWorkOrderNotes,
+      staleSweep:staleSweepResult,
       liveWriteExecuted:!!(manualWorkOrderNotes&&manualWorkOrderNotes.liveWriteExecuted===true)
     };
   }
@@ -1319,7 +1321,122 @@ CF.EventDrivenServiceAutomation = (function () {
       liveWriteExecuted:!!(result&&result.liveWriteExecuted===true)
     };
   }
-  return{version:VERSION,kick:kick,worker:worker,acceptanceStep:acceptanceStep,recoveryWatchdog:recoveryWatchdog,activate:activate,disable:disable,inspect:inspect,queuedRequestIds:queue_,allHandlerNames:function(){return[FINAL_HANDLER,WATCHDOG_HANDLER];}};
+  /* CF_SERVICEOPS_V5_14_6_STALE_AND_MANUALLY_HANDLED_SWEEP_R1
+   * Two backlog defects left requests looking "in progress" for weeks:
+   *  1) The watchdog only recovers requests submitted in the last 7 days, so a
+   *     request that stalled in CUSTOMER RESOLVED / READY FOR ... was never
+   *     looked at again.
+   *  2) NEEDS REVIEW rows that staff resolved directly in Striven (by creating
+   *     the Sales Order) were never closed.
+   * This sweep is GOOGLE-SHEET-ONLY. It never creates or updates anything in
+   * Striven and never creates a Sales Order. It only:
+   *  - closes a row as COMPLETED when a Sales Order is already linked, or the
+   *    existing high-confidence operational reconciler links one;
+   *  - moves an old stalled row with no Sales Order to NEEDS REVIEW with a plain
+   *    explanation, so it stops looking like work in progress.
+   * Customer identity conflicts and possible duplicates are left untouched.
+   * Scheduled runs are OFF until script property
+   * CF_SERVICEOPS_STALE_SWEEP_ENABLED=TRUE; RUN_StaleSweepPreview() is read-only.
+   */
+  var STALE_SWEEP_ENABLED='CF_SERVICEOPS_STALE_SWEEP_ENABLED';
+  var STALE_SWEEP_LAST='CF_SERVICEOPS_STALE_SWEEP_LAST_AT_MS';
+  var STALE_SWEEP_INTERVAL_MS=6*60*60*1000;
+  var STALE_SWEEP_MAX_ROWS=25;
+  var IN_FLIGHT_STAGES=['NEW INTAKE','READY FOR CUSTOMER CREATE','READY FOR LOCATION CREATE','READY FOR CONTACT CREATE','CREATING CUSTOMER STRUCTURE','CUSTOMER RESOLVED','CUSTOMER STRUCTURE COMPLETE','SALES ORDER CREATED'];
+  function staleSweepClassify_(r,nowMs){
+    if(!r||terminal_(r))return null;
+    var stage=upper_(r['Current Stage']),created=dateMs_(r['Submitted At']||r['Created At']);
+    var old=!!created&&nowMs-created>RECOVERY_LOOKBACK_MS;
+    var review=stage==='NEEDS REVIEW';
+    if(!review&&!(old&&IN_FLIGHT_STAGES.indexOf(stage)!==-1))return null;
+    var text=[r['Manual Review Reason'],r['Blocking Issue'],r['Next Action'],r['Reconciliation Status']].map(clean_).join(' ');
+    var risk=upper_(r['Duplicate Risk Status']);
+    if(/POSSIBLE DUPLICATE|DUPLICATE REQUEST|UNCERTAIN_RECONCILE/i.test(text)||(risk&&risk!=='NONE'))return{action:'LEAVE',reason:'DUPLICATE_OR_UNCERTAIN_WRITE_NEEDS_HUMAN'};
+    var customerId=clean_(r['Matched Customer ID']||r['Created Customer ID']);
+    if(!customerId)return{action:'LEAVE',reason:'NO_RESOLVED_CUSTOMER'};
+    if(knownOrderId_(r)){
+      if(review&&staleExistingOrderReview_(r))return{action:'RECERTIFY',reason:'SALES_ORDER_REVIEW_RECHECK_WITH_CURRENT_RULES'};
+      if(review)return{action:'CLOSE_LINKED',reason:'REVIEW_ALREADY_HAS_SALES_ORDER'};
+      return{action:'REQUEUE',reason:'STALLED_ROW_HAS_SALES_ORDER_NEEDS_CERTIFICATION'};
+    }
+    return{action:'TRY_LINK',reason:review?'REVIEW_MAY_HAVE_MANUAL_SALES_ORDER':'STALLED_BEFORE_SALES_ORDER',stale:old,review:review};
+  }
+  function staleSweepClose_(r,reason){
+    var priorStage=clean_(r['Current Stage']),priorReason=clean_(r['Manual Review Reason']||r['Blocking Issue']);
+    if(typeof CF.Util.clearRowDataValidations==='function')CF.Util.clearServiceRequestRowValidationsById(r['Request ID']);
+    CF.Util.patchServiceRequestById(r['Request ID'],{
+      'Updated At':now_(),
+      'Current Stage':'COMPLETED',
+      'Request Status':'COMPLETED',
+      'Manual Review?':'NO',
+      'Manual Review Reason':'',
+      'Blocking Issue':'',
+      'Next Action':'NONE',
+      'Work Order Action':'LINK EXISTING',
+      'Striven Sync Status':'SYNCED',
+      'Striven Sync Error':'',
+      'Reconciliation Status':'CLOSED BY BACKLOG SWEEP — SALES ORDER '+knownOrderId_(r)+' FOUND IN STRIVEN',
+      'Final Outcome':'COMPLETED - SALES ORDER HANDLED IN STRIVEN',
+      'Completed At':clean_(r['Completed At'])||now_()
+    });
+    log_('STALE_SWEEP','CLOSED_LINKED_SALES_ORDER',r['Request ID'],{salesOrderId:knownOrderId_(r),priorStage:priorStage,priorReason:priorReason,reason:reason},'Sheet-only closure; no Striven write.');
+  }
+  function staleSweepPark_(r){
+    var message='Stalled at '+clean_(r['Current Stage'])+' and outside the 7-day automatic recovery window. No Sales Order was found in Striven. Confirm whether this service is still needed, then continue or cancel it.';
+    if(typeof CF.Util.clearRowDataValidations==='function')CF.Util.clearServiceRequestRowValidationsById(r['Request ID']);
+    CF.Util.patchServiceRequestById(r['Request ID'],{
+      'Updated At':now_(),
+      'Current Stage':'NEEDS REVIEW',
+      'Request Status':'BLOCKED',
+      'Manual Review?':'YES',
+      'Manual Review Reason':message,
+      'Blocking Issue':message,
+      'Next Action':'CONFIRM STALLED REQUEST',
+      'Reconciliation Status':'STALLED — OUTSIDE AUTOMATIC RECOVERY WINDOW'
+    });
+    log_('STALE_SWEEP','PARKED_STALLED_REQUEST',r['Request ID'],{priorStage:clean_(r['Current Stage'])},'Sheet-only; no Striven write.');
+  }
+  function staleSweep(options){
+    options=options||{};
+    var apply=options.apply===true,max=Math.max(1,Number(options.maxRows)||STALE_SWEEP_MAX_ROWS),nowMs=Date.now(),started=Date.now();
+    var out={ok:true,version:VERSION,mode:apply?'APPLY_SHEET_ONLY':'PREVIEW_READ_ONLY',scanned:0,eligible:0,closed:0,linkedThenClosed:0,parked:0,left:0,wouldClose:0,wouldTryLink:0,byReason:{},samples:[],liveStrivenWriteExecuted:false,liveWriteExecuted:false};
+    var rows=CF.Util.readRecords('SERVICE_REQUESTS');
+    for(var i=0;i<rows.length;i++){
+      var r=rows[i],c=staleSweepClassify_(r,nowMs);out.scanned++;
+      if(!c)continue;
+      out.eligible++;out.byReason[c.reason]=(out.byReason[c.reason]||0)+1;
+      if(out.samples.length<40)out.samples.push({requestId:clean_(r['Request ID']),stage:clean_(r['Current Stage']),action:c.action,reason:c.reason,salesOrderId:knownOrderId_(r)});
+      if(c.action==='LEAVE'){out.left++;continue;}
+      if(!apply){if(c.action==='CLOSE_LINKED')out.wouldClose++;else if(c.action==='TRY_LINK')out.wouldTryLink++;else out.wouldRequeue=(out.wouldRequeue||0)+1;continue;}
+      if(out.closed+out.parked+(out.requeued||0)>=max||Date.now()-started>150000){out.truncated=true;break;}
+      if(c.action==='CLOSE_LINKED'){staleSweepClose_(r,c.reason);out.closed++;continue;}
+      if(c.action==='RECERTIFY'){
+        var rechecked=recoverStaleExistingOrderReview_(r);
+        if(rechecked&&upper_(rechecked['Current Stage'])!=='NEEDS REVIEW'){enqueue_(r['Request ID']);out.requeued=(out.requeued||0)+1;}
+        else out.left++;
+        continue;
+      }
+      if(c.action==='REQUEUE'){enqueue_(r['Request ID']);out.requeued=(out.requeued||0)+1;log_('STALE_SWEEP','REQUEUED_FOR_CERTIFICATION',r['Request ID'],{salesOrderId:knownOrderId_(r)},'Existing Sales Order will be certified; another Sales Order can never be created once one is known.');continue;}
+      try{reconcileOperationalLinks_(r['Request ID']);}catch(linkError){log_('STALE_SWEEP','LINK_RECONCILE_FAILED',r['Request ID'],{error:String(linkError&&linkError.message||linkError)},'');continue;}
+      var after=request_(r['Request ID'])||r;
+      if(knownOrderId_(after)){staleSweepClose_(after,c.reason+'_LINKED_BY_RECONCILER');out.closed++;out.linkedThenClosed++;continue;}
+      if(c.stale&&!c.review){staleSweepPark_(after);out.parked++;continue;}
+      out.left++;
+    }
+    if(apply&&out.requeued)ensureWorker_(WORKER_DELAY_MS,'');
+    if(apply&&(out.closed||out.parked))refreshQueue_();
+    out.durationMs=Date.now()-started;
+    return out;
+  }
+  function scheduledStaleSweep_(){
+    if(upper_(props_().getProperty(STALE_SWEEP_ENABLED))!=='TRUE')return{ok:true,status:'STALE_SWEEP_DISABLED',liveWriteExecuted:false};
+    var last=Number(props_().getProperty(STALE_SWEEP_LAST)||0);
+    if(last&&Date.now()-last<STALE_SWEEP_INTERVAL_MS)return{ok:true,status:'STALE_SWEEP_NOT_DUE',liveWriteExecuted:false};
+    props_().setProperty(STALE_SWEEP_LAST,String(Date.now()));
+    try{return staleSweep({apply:true});}
+    catch(e){return{ok:false,status:'STALE_SWEEP_ERROR',error:String(e&&e.message||e),liveWriteExecuted:false};}
+  }
+  return{version:VERSION,kick:kick,worker:worker,acceptanceStep:acceptanceStep,recoveryWatchdog:recoveryWatchdog,activate:activate,disable:disable,inspect:inspect,staleSweep:staleSweep,queuedRequestIds:queue_,allHandlerNames:function(){return[FINAL_HANDLER,WATCHDOG_HANDLER];}};
 })();
 
 /* CF_SERVICEOPS_V5_14_4_CANONICAL_TRIGGER_HANDLERS_R1
@@ -1677,3 +1794,18 @@ CF.StatusWarningReconciler=(function(){
 
 
 
+
+/* CF_SERVICEOPS_V5_14_6_STALE_SWEEP_RUNNERS_R1
+ * Manual runners for the Google-Sheet-only backlog sweep. Preview never writes.
+ */
+function RUN_StaleSweepPreview() {
+  var result = CF.EventDrivenServiceAutomation.staleSweep({ apply: false });
+  Logger.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+function RUN_StaleSweepApply() {
+  var result = CF.EventDrivenServiceAutomation.staleSweep({ apply: true });
+  Logger.log(JSON.stringify(result, null, 2));
+  return result;
+}

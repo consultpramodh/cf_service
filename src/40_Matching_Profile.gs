@@ -1151,6 +1151,36 @@ function contactNameCandidates_(request, contacts) {
     }), 'Contact ID');
   }
 
+  /* CF_SERVICEOPS_V5_14_6_DUPLICATE_CONTACT_TIEBREAK_R1
+   * Under one already-resolved Customer, Contacts with the identical full name
+   * are duplicate records of the same person. Link the oldest record (lowest
+   * Contact ID) instead of parking the request; CustomerContactInfoSync then
+   * adds any new phone/email to that Contact. When requireIdenticalName is
+   * true, every candidate must carry exactly the same normalized full name, so
+   * household members with different names never collapse together.
+   */
+  function contactFullNameKey_(row) {
+    var name = clean_(row && (row['Full Name'] || [row['First Name'], row['Last Name']].filter(Boolean).join(' ')));
+    try { if (typeof name.normalize === 'function') name = name.normalize('NFD').replace(/[̀-ͯ]/g, ''); } catch (ignored) {}
+    return name.toUpperCase().replace(/['‘’ʼ`]/g, '').replace(/[^A-Z0-9]+/g, '');
+  }
+  function duplicateContactPick_(candidates, requireIdenticalName) {
+    var rows = uniqueById_(candidates || [], 'Contact ID');
+    if (rows.length < 2) return null;
+    if (requireIdenticalName) {
+      var key = contactFullNameKey_(rows[0]);
+      if (!key || !rows.every(function (row) { return contactFullNameKey_(row) === key; })) return null;
+    }
+    if (!rows.every(function (row) { return /^\d+$/.test(clean_(row['Contact ID'])); })) return null;
+    return rows.slice().sort(function (a, b) { return Number(a['Contact ID']) - Number(b['Contact ID']); })[0];
+  }
+  function duplicateContactMatch_(row, candidates, method) {
+    return {
+      status: 'MATCHED', id: String(row['Contact ID']), row: row, action: 'LINK EXISTING', method: method,
+      candidates: [], duplicateContactIds: uniqueById_(candidates || [], 'Contact ID').map(function (x) { return String(x['Contact ID']); })
+    };
+  }
+
     function resolveContact_(request, customerId, maps, selectedContactId) {
     if (!customerId) {
       return { status: 'NOT CHECKED', id: '', row: {}, action: 'CREATE', method: '', candidates: [] };
@@ -1238,6 +1268,8 @@ function contactNameCandidates_(request, contacts) {
       }
 
       if (namedWithinSignal.length > 1) {
+        var signalPick = duplicateContactPick_(namedWithinSignal, false);
+        if (signalPick) return duplicateContactMatch_(signalPick, namedWithinSignal, label + ' + NAME + DUPLICATE CONTACT RECORDS (OLDEST)');
         return {
           status: 'AMBIGUOUS', id: '', row: {}, action: 'REVIEW', method: label + ' + MULTIPLE NAME MATCHES',
           candidates: namedWithinSignal,
@@ -1277,6 +1309,8 @@ function contactNameCandidates_(request, contacts) {
     // merged onto that same Contact by CustomerContactInfoSync.
     if (nameCandidates.length === 1) return matchedContact_(nameCandidates[0], 'NAME WITHIN RESOLVED CUSTOMER');
     if (nameCandidates.length > 1) {
+      var namePick = duplicateContactPick_(nameCandidates, true);
+      if (namePick) return duplicateContactMatch_(namePick, nameCandidates, 'NAME WITHIN RESOLVED CUSTOMER + DUPLICATE CONTACT RECORDS (OLDEST)');
       return {
         status: 'AMBIGUOUS', id: '', row: {}, action: 'REVIEW', method: 'MULTIPLE CONTACT NAME MATCHES',
         candidates: nameCandidates, reviewReason: 'Multiple Contacts on the resolved Customer have the submitted name.'
@@ -1289,6 +1323,54 @@ function contactNameCandidates_(request, contacts) {
   /************************************************************
    * LOCATION MATCHING
    ************************************************************/
+
+  /* CF_SERVICEOPS_V5_14_6_DUPLICATE_LOCATION_TIEBREAK_R1
+   * Several Locations under the SAME resolved Customer with the SAME canonical
+   * street (unit included) and postal are duplicate records of one premises,
+   * not different places. Choose one deterministically instead of parking the
+   * request: (1) the unique active "Primary Location"; (2) the Location used by
+   * the most recent Striven work for this Customer; (3) the oldest record.
+   * Different units/addresses never reach this helper.
+   */
+  function locationActive_(row) {
+    var status = clean_(row && row['Status']).toUpperCase();
+    return !status || /^(ACTIVE|OPEN|TRUE|YES)$/.test(status);
+  }
+  function locationAgeKey_(row) {
+    var ms = new Date(row && row['Created At']).getTime();
+    return isNaN(ms) || !row['Created At'] ? Number.MAX_SAFE_INTEGER : ms;
+  }
+  function duplicateLocationPick_(candidates, customerId, maps) {
+    var rows = uniqueById_(candidates || [], 'Location ID');
+    if (rows.length < 2) return null;
+    var active = rows.filter(locationActive_);
+    if (active.length === 1) return { row: active[0], rule: 'ONLY ACTIVE RECORD' };
+    if (active.length) rows = active;
+
+    var primary = rows.filter(function (row) { return clean_(row['Location Name']).toUpperCase() === 'PRIMARY LOCATION'; });
+    if (primary.length === 1) return { row: primary[0], rule: 'PRIMARY LOCATION' };
+
+    var ids = {};
+    rows.forEach(function (row) { ids[String(row['Location ID'])] = row; });
+    var operational = (maps && maps.operationalByCustomer && maps.operationalByCustomer[String(customerId)]) || [];
+    var latest = null, latestMs = -1, tie = false;
+    operational.forEach(function (op) {
+      var lid = clean_(op['Location ID']);
+      if (!lid || !ids[lid]) return;
+      var ms = new Date(op['Sales Order Date'] || op['Created At'] || op['Scheduled Date'] || op['Completed At']).getTime();
+      if (isNaN(ms)) return;
+      if (ms > latestMs) { latestMs = ms; latest = lid; tie = false; }
+      else if (ms === latestMs && lid !== latest) tie = true;
+    });
+    if (latest && !tie) return { row: ids[latest], rule: 'MOST RECENT SERVICE WORK' };
+
+    var sorted = rows.slice().sort(function (a, b) {
+      var ak = locationAgeKey_(a), bk = locationAgeKey_(b);
+      if (ak !== bk) return ak - bk;
+      return Number(a['Location ID']) - Number(b['Location ID']);
+    });
+    return { row: sorted[0], rule: 'OLDEST RECORD' };
+  }
 
   function resolveLocation_(request, customerId, maps, selectedLocationId) {
     if (!customerId) return { status: 'NOT CHECKED', id: '', row: {}, action: 'CREATE' };
@@ -1318,6 +1400,14 @@ function contactNameCandidates_(request, contacts) {
       return { status: 'MATCHED', id: String(exact[0]['Location ID']), row: exact[0], action: 'LINK EXISTING', method: 'CANONICAL ADDRESS' };
     }
     if (exact.length > 1) {
+      var exactPick = duplicateLocationPick_(exact, customerId, maps);
+      if (exactPick) {
+        return {
+          status: 'MATCHED', id: String(exactPick.row['Location ID']), row: exactPick.row, action: 'LINK EXISTING',
+          method: 'CANONICAL ADDRESS + DUPLICATE LOCATION RECORDS (' + exactPick.rule + ')', candidates: [],
+          duplicateLocationIds: exact.map(function (row) { return String(row['Location ID']); })
+        };
+      }
       return { status: 'AMBIGUOUS', id: '', row: {}, action: 'REVIEW', method: 'MULTIPLE CANONICAL ADDRESSES', candidates: exact };
     }
 
@@ -1336,6 +1426,14 @@ function contactNameCandidates_(request, contacts) {
       return { status: 'MATCHED', id: String(structured[0]['Location ID']), row: structured[0], action: 'LINK EXISTING', method: 'STREET + POSTAL' };
     }
     if (structured.length > 1) {
+      var structuredPick = duplicateLocationPick_(structured, customerId, maps);
+      if (structuredPick) {
+        return {
+          status: 'MATCHED', id: String(structuredPick.row['Location ID']), row: structuredPick.row, action: 'LINK EXISTING',
+          method: 'STREET + POSTAL + DUPLICATE LOCATION RECORDS (' + structuredPick.rule + ')', candidates: [],
+          duplicateLocationIds: structured.map(function (row) { return String(row['Location ID']); })
+        };
+      }
       return {
         status: 'AMBIGUOUS', id: '', row: {}, action: 'REVIEW', method: 'MULTIPLE EXACT ADDRESS IDENTITIES', candidates: structured,
         reviewReason: 'Blocked location match. Why: multiple Locations on the resolved Customer have the same street/postal identity. Correct: select the exact service Location.'
