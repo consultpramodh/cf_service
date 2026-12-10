@@ -1,7 +1,7 @@
 // Standalone Node test for the Service appointment confirmation project.
 // Stubs Google services and Striven. Run: node tests/confirmation.test.js
 const fs = require('fs'), vm = require('vm'), path = require('path'), assert = require('assert');
-const dir = path.join(__dirname, '../apps-script/');
+const dir = path.join(__dirname, '../apps-script-v1-standalone/');
 
 function fmt(d, tz, f) {
   const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',

@@ -3,9 +3,11 @@
 Service department automation for Classic Fireplace & BBQ Store.
 
 - `data/`: service-area reference data.
-- `apps-script/`: **Service Appointment Confirmation**, a standalone Google Apps Script project, separate from Task Mapping.
+- `apps-script-v1-standalone/`: **Service Appointment Confirmation v1**, a standalone Apps Script project. Kept for reference only.
 
-## Service Appointment Confirmation
+> **Current version:** `apps-script/61_Service_Notifications.gs` in `cf_taskmapping` (v2). It runs inside Task Mapping, uses its shared Striven helpers, and adds the API-budget limits. Make changes there, not here.
+
+## Service Appointment Confirmation (v1, standalone; superseded)
 
 Striven's Sales Order notification is one generic email for every order type, and its merge fields have no appointment date, arrival window or service address. This project sends the Service confirmation email itself. It only reads from Striven and never writes to it.
 
@@ -33,7 +35,7 @@ If a send is interrupted, it is never retried automatically. `resetConfirmationS
 
 ### Setup
 
-1. Create a new Apps Script project under the mailbox that should send the emails. Copy in the files from `apps-script/`, including `appsscript.json`.
+1. Create a new Apps Script project under the mailbox that should send the emails. Copy in the files from `apps-script-v1-standalone/`, including `appsscript.json`.
 2. Add these in **Project Settings → Script Properties**:
    - `CLIENT_ID` and `CLIENT_SECRET`: Striven API credentials.
    - `SERVICE_WORK_ORDERS_REPORT_URL`: the Striven report API URL for Service Work Orders.
@@ -52,5 +54,5 @@ If a send is interrupted, it is never retried automatically. `resetConfirmationS
 ### Tests
 
 ```bash
-node tests/confirmation.test.js
+node tests/confirmation-v1-standalone.test.js
 ```
